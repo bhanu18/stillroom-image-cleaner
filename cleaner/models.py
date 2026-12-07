@@ -3,11 +3,13 @@
 import hashlib
 import json
 import os
+import warnings
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
 
-from .devices import identity, select, validate_device
+from .devices import identity, inference_dtype, select, validate_device
 from .domain import Problem
 from .images import neutral, normalize
 
@@ -18,6 +20,43 @@ def hash_file(path):
         for block in iter(lambda: f.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def load_weights(factory, path, device, dtype_name, torch, **kwargs):
+    """Load float32 as before. CUDA BiRefNet and SAM load directly in the compute dtype."""
+    if dtype_name == "float32":
+        return factory.from_pretrained(path, local_files_only=True, **kwargs).eval().float().to(device)
+    # dtype avoids a second full-precision GPU copy. low_cpu_mem_usage needs Accelerate, which is not installed.
+    return (
+        factory.from_pretrained(path, local_files_only=True, dtype=getattr(torch, dtype_name), **kwargs)
+        .eval()
+        .to(device)
+    )
+
+
+def sam2_config(path):
+    """Load the image config without the sam2_video type warning from from_pretrained."""
+    from transformers import Sam2Config
+
+    return Sam2Config.from_dict(json.loads((Path(path) / "config.json").read_text()))
+
+
+def cuda_autocast(torch, device, dtype_name):
+    if device == "cuda" and dtype_name != "float32":
+        return torch.autocast(device_type="cuda", dtype=getattr(torch, dtype_name))
+    return nullcontext()
+
+
+def move_batch(batch, torch, device, dtype_name):
+    dtype = getattr(torch, dtype_name)
+    for key, value in list(batch.items()):
+        if not hasattr(value, "to"):
+            continue
+        value = value.to(device)
+        if dtype_name != "float32" and torch.is_floating_point(value):
+            value = value.to(dtype=dtype)
+        batch[key] = value
+    return batch
 
 
 class Registry:
@@ -63,15 +102,19 @@ class Models:
     def load(self, name):
         os.environ["HF_HUB_OFFLINE"] = "1"
         os.environ["TRANSFORMERS_OFFLINE"] = "1"
+        # Set before the first Torch import so the CUDA allocator can use expandable segments.
+        if self.device in ("cuda", "auto"):
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         m = self.registry.manifest(name)
         import torch
 
         device = select(torch, m, self.device, self.qualification)
+        dtype_name = inference_dtype(torch, device, name)
         self.last = {"manifest": m["id"], "requested_device": self.device, "device": device,
-                     "dtype": "float32", "runtime": identity(torch, device)}
+                     "dtype": dtype_name, "runtime": identity(torch, device)}
         if device == "cuda":
             torch.cuda.reset_peak_memory_stats(0)
-        return self.registry.root / name, m, device
+        return self.registry.root / name, m, device, dtype_name
 
     def diagnostics(self):
         if self.last.get("device") == "cuda":
@@ -85,7 +128,8 @@ class Models:
         import torch
         from transformers import AutoModel, AutoProcessor
 
-        path, m, device = self.load("siglip")
+        path, m, device, _dtype_name = self.load("siglip")
+        # SigLIP stays float32 so stored search vectors stay comparable with CPU and MPS.
         model = AutoModel.from_pretrained(path, local_files_only=True).eval().float().to(device)
         processor = AutoProcessor.from_pretrained(path, local_files_only=True, use_fast=False)
         with torch.inference_mode():
@@ -104,18 +148,22 @@ class Models:
         from PIL import Image
 
         name = "sam2" if mode == "interactive" else ("u2net" if lightweight else "birefnet")
-        path, m, device = self.load(name)
+        path, m, device, dtype_name = self.load(name)
         with torch.inference_mode():
             if name == "birefnet":
                 from torchvision import transforms
                 from transformers import AutoModelForImageSegmentation
 
-                model = (
-                    AutoModelForImageSegmentation.from_pretrained(path, trust_remote_code=True, local_files_only=True)
-                    .eval()
-                    .float()
-                    .to(device)
-                )
+                # Kornia still decorates helpers with torch.jit.script. The reviewed BiRefNet file imports that path.
+                with warnings.catch_warnings():
+                    warnings.filterwarnings(
+                        "ignore",
+                        message=r"`torch\.jit\.script` is deprecated\..*",
+                        category=FutureWarning,
+                    )
+                    model = load_weights(
+                        AutoModelForImageSegmentation, path, device, dtype_name, torch, trust_remote_code=True
+                    )
                 tensor = (
                     transforms.Compose(
                         [
@@ -125,13 +173,15 @@ class Models:
                         ]
                     )(neutral(image))
                     .unsqueeze(0)
-                    .to(device)
+                    .to(device=device, dtype=getattr(torch, dtype_name))
                 )
-                mask = model(tensor)[-1].sigmoid()[0, 0].float().cpu().numpy()
+                with cuda_autocast(torch, device, dtype_name):
+                    mask = model(tensor)[-1].sigmoid()[0, 0]
+                mask = mask.float().cpu().numpy()
             elif name == "sam2":
                 from transformers import Sam2Model, Sam2Processor
 
-                model = Sam2Model.from_pretrained(path, local_files_only=True).eval().float().to(device)
+                model = load_weights(Sam2Model, path, device, dtype_name, torch, config=sam2_config(path))
                 processor = Sam2Processor.from_pretrained(path, local_files_only=True)
                 points = (prompts or {}).get("points", [])
                 box = (prompts or {}).get("box")
@@ -152,9 +202,12 @@ class Models:
                             ]
                         ]
                     ]
-                inputs = processor(images=neutral(image), return_tensors="pt", **kwargs).to(device)
-                prediction = model(**inputs, multimask_output=True)
-                masks = processor.post_process_masks(prediction.pred_masks.cpu(), inputs["original_sizes"])[0][
+                inputs = move_batch(
+                    processor(images=neutral(image), return_tensors="pt", **kwargs), torch, device, dtype_name
+                )
+                with cuda_autocast(torch, device, dtype_name):
+                    prediction = model(**inputs, multimask_output=True)
+                masks = processor.post_process_masks(prediction.pred_masks.float().cpu(), inputs["original_sizes"])[0][
                     0
                 ].numpy()
                 scores = prediction.iou_scores[0, 0].float().cpu().numpy()
@@ -177,6 +230,8 @@ class Models:
                 spec = importlib.util.spec_from_file_location("approved_u2net", path / "u2net.py")
                 module = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(module)
+                # Reviewed U²-Net calls the deprecated alias. interpolate is the same operation.
+                module.F.upsample = module.F.interpolate
                 model = module.U2NETP(3, 1).eval().float().to(device)
                 model.load_state_dict(load_file(str(path / "model.safetensors")))
                 a = np.asarray(neutral(image).resize((320, 320)), dtype=np.float32) / 255

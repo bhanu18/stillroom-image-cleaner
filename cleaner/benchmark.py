@@ -97,9 +97,12 @@ def approve(root, name, original, device, report, report_path):
         runtime = report["fixtures"][0][device]["runtime"]
         if any(row[device]["runtime"] != runtime for row in report["fixtures"]):
             raise Problem("BENCHMARK_FAILED", "Runtime changed during qualification")
+        dtype = report["fixtures"][0][device].get("dtype", "float32")
+        if any(row[device].get("dtype", "float32") != dtype for row in report["fixtures"]):
+            raise Problem("BENCHMARK_FAILED", "Compute dtype changed during qualification")
         current["qualified_devices"] = sorted(set(current.get("qualified_devices", [])) | {device})
         current.setdefault("device_qualifications", {})[device] = {
-            "model": current["id"], "runtime": runtime, "report": str(report_path),
+            "model": current["id"], "runtime": runtime, "report": str(report_path), "dtype": dtype,
         }
         temporary = None
         try:

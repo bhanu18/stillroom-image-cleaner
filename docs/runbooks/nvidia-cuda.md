@@ -64,7 +64,11 @@ available, or `cpu` for CPU-only execution. Unavailable accelerators and acceler
 OOM trigger one fresh CPU attempt with the original model and remaining job deadline.
 Fallback is recorded in diagnostics and job warnings. Integrity, qualification and
 unrelated inference errors do not trigger CPU retry. Lightweight model substitution
-remains a separate explicit job option. GPU inference remains serial and float32.
+remains a separate explicit job option. Inference stays serial. BiRefNet and SAM 2.1
+use bfloat16 on compute capability 8 and newer, and float16 on older CUDA GPUs, so
+an 8GB card can run the 1024 input. SigLIP and U²-Net stay float32. A CUDA approval
+records that dtype; requalify with `--approve-device` after upgrading to this build.
+CPU stays float32.
 
 For a real-model smoke check, use an isolated data root with provisioned/qualified
 models and the generated `fixtures/` directory, then run:

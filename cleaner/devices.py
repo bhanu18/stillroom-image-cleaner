@@ -30,13 +30,28 @@ def identity(torch, device):
     return result
 
 
+# BiRefNet and SAM 2.1 are the 1024-input models that do not fit an 8GB card in float32.
+REDUCED_PRECISION = {"birefnet", "sam2", "birefnet_v1", "sam2_v1"}
+
+
+def inference_dtype(torch, device, model=None):
+    """CUDA compute type for a model. CPU, MPS, SigLIP, and U²-Net stay float32."""
+    if device != "cuda" or model not in REDUCED_PRECISION:
+        return "float32"
+    major, _minor = torch.cuda.get_device_capability(0)
+    # Ampere and newer run bfloat16. Turing 8GB cards run float16.
+    return "bfloat16" if major >= 8 else "float16"
+
+
 def select(torch, manifest, requested, qualification=False):
     validate_device(requested)
 
     def qualified(device):
         evidence = manifest.get("device_qualifications", {}).get(device, {})
+        # Missing dtype is the historical float32 approval. MPS records keep matching.
         return (device in manifest.get("qualified_devices", []) and evidence.get("model") == manifest["id"]
-                and evidence.get("runtime") == identity(torch, device))
+                and evidence.get("runtime") == identity(torch, device)
+                and evidence.get("dtype", "float32") == inference_dtype(torch, device, manifest.get("adapter")))
 
     if requested == "auto":
         for device in ("cuda", "mps"):

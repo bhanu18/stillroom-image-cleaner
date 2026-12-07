@@ -125,6 +125,59 @@ def test_corrupted_model_never_approved(monkeypatch, tmp_path):
     assert target.read_bytes() == original
 
 
+def test_cuda_inference_dtype_follows_capability():
+    ampere = fake_torch()
+    turing = fake_torch()
+    turing.cuda.get_device_capability = lambda _: (7, 5)
+    assert devices.inference_dtype(ampere, "cuda", "birefnet") == "bfloat16"
+    assert devices.inference_dtype(ampere, "cuda", "sam2_v1") == "bfloat16"
+    assert devices.inference_dtype(turing, "cuda", "birefnet") == "float16"
+    assert devices.inference_dtype(turing, "cuda", "sam2") == "float16"
+    assert devices.inference_dtype(ampere, "cuda", "siglip") == "float32"
+    assert devices.inference_dtype(ampere, "cuda", "u2net") == "float32"
+    assert devices.inference_dtype(ampere, "mps", "birefnet") == "float32"
+    assert devices.inference_dtype(ampere, "cpu", "sam2") == "float32"
+
+
+def test_cuda_approval_must_match_reduced_dtype(monkeypatch):
+    monkeypatch.setattr(devices.platform, "system", lambda: "Linux")
+    torch = fake_torch()
+    manifest = approved(torch, "cuda")
+    manifest["adapter"] = "birefnet_v1"
+    manifest["device_qualifications"]["cuda"]["dtype"] = "float32"
+    assert devices.select(torch, manifest, "auto") == "cpu"
+    with pytest.raises(Problem) as error:
+        devices.select(torch, manifest, "cuda")
+    assert error.value.code == "DEVICE_UNQUALIFIED"
+    manifest["device_qualifications"]["cuda"]["dtype"] = "bfloat16"
+    assert devices.select(torch, manifest, "cuda") == "cuda"
+    assert devices.select(torch, manifest, "cuda", qualification=True) == "cuda"
+
+
+def test_mps_approval_without_dtype_stays_valid(monkeypatch):
+    monkeypatch.setattr(devices.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(devices.platform, "machine", lambda: "arm64")
+    torch = fake_torch()
+    manifest = approved(torch, "mps")
+    manifest["adapter"] = "birefnet_v1"
+    assert "dtype" not in manifest["device_qualifications"]["mps"]
+    assert devices.select(torch, manifest, "mps") == "mps"
+    assert devices.select(torch, manifest, "auto") == "mps"
+
+
+def test_approval_persists_dtype(monkeypatch, tmp_path):
+    target, fixtures = fixture_model(tmp_path)
+
+    def measure(root, name, path, prompts, device):
+        dtype = "float32" if device == "cpu" else "bfloat16"
+        return np.array([1.0, 0.0]), {"runtime": {"device": device}, "device": device, "dtype": dtype}
+
+    monkeypatch.setattr(benchmark, "measurement", measure)
+    benchmark.qualify(tmp_path, "siglip", fixtures, "cuda", True)
+    saved = json.loads(target.read_text())
+    assert saved["device_qualifications"]["cuda"]["dtype"] == "bfloat16"
+
+
 def test_only_accelerator_oom_is_classified(monkeypatch):
     import sys
 

@@ -64,7 +64,7 @@ Runtime inference does not download weights and the macOS inference subprocess d
 
 The BiRefNet option records approval of its pinned custom Python code; consult [model provenance](licenses/README.md). Each artifact directory contains exact file hashes and an immutable source revision. Existing directories are never overwritten. U²-Net's official small checkpoint is converted with `torch.load(weights_only=True)` to safetensors during provisioning. User-supplied model weights are not accepted.
 
-Models run in disposable subprocesses, one at a time. Automatic selection prefers host-qualified CUDA on Linux or MPS on Apple Silicon, otherwise CPU. Real checks found significant BiRefNet swap growth under the current workload; the scheduler requires additional headroom and stops a model when swap grows by more than 512 MiB. Enable the explicit lightweight fallback option when appropriate. U²-Net never substitutes for prompted SAM selection.
+Models run in disposable subprocesses, one at a time. On CUDA, BiRefNet and SAM 2.1 use bfloat16 on Ampere and newer GPUs and float16 on older ones; SigLIP and U²-Net stay float32, and MPS stays float32. Requalify CUDA after upgrading to this build. Automatic selection prefers host-qualified CUDA on Linux or MPS on Apple Silicon, otherwise CPU. Real checks found significant BiRefNet swap growth under the current workload; the scheduler requires additional headroom and stops a model when swap grows by more than 512 MiB. Enable the explicit lightweight fallback option when appropriate. U²-Net never substitutes for prompted SAM selection.
 
 ## Qdrant
 
